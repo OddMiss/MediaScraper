@@ -79,7 +79,7 @@ def test_bot_reports_skipped_preview_in_playlist(monkeypatch, tmp_path: Path) ->
     class Status:
         text = ""
 
-        async def edit_text(self, text: str):
+        async def edit_text(self, text: str, **kwargs):
             self.text = text
             return self
 
@@ -90,7 +90,7 @@ def test_bot_reports_skipped_preview_in_playlist(monkeypatch, tmp_path: Path) ->
         def __init__(self):
             self.status = Status()
 
-        async def reply_text(self, text: str):
+        async def reply_text(self, text: str, **kwargs):
             self.status.text = text
             return self.status
 

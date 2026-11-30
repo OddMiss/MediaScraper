@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import hashlib
+import html
 import logging
 import os
 import time
@@ -15,14 +16,18 @@ from typing import Any, TypeVar
 
 from telegram import Message, Update
 from telegram.error import NetworkError, TimedOut
-from telegram.ext import Application, ContextTypes, ExtBot, MessageHandler, filters
+from telegram.constants import ParseMode
+from telegram.ext import Application, CommandHandler, ContextTypes, ExtBot, MessageHandler, filters
 from telegram.request import HTTPXRequest
 from dotenv import load_dotenv
 
 from download_index import DownloadIndex
 from bilibili_source import BilibiliSource
+from ffmpeg_installer import FfmpegInstallError, FfmpegInstaller
 from inmp3_source import InMp3Source
-from media_types import SourceError
+from media_types import MediaKind, SourceError
+from mp3_convert_index import Mp3ConvertIndex
+from mp3_converter import Mp3ConversionError, Mp3Converter
 from polling_health import PollingHealth
 from source_registry import SourceRegistry
 from url_tools import extract_urls, title_hint_before_url
@@ -32,6 +37,7 @@ from pipixia_source import PipixiaSource
 from tiktok_source import TikTokSource
 from x_twitter_source import XTwitterSource
 from xiaohongshu_source import XiaohongshuSource
+from video_index import VideoIndex
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOG_DIR = SCRIPT_DIR / "logs"
@@ -119,6 +125,8 @@ LOGGER = logging.getLogger("bot")
 load_dotenv(SCRIPT_DIR / ".env")
 DOWNLOAD_DIR = SCRIPT_DIR / "downloads"
 DOWNLOAD_INDEX = DownloadIndex(DOWNLOAD_DIR / "index.json")
+VIDEO_INDEX = VideoIndex(DOWNLOAD_DIR / "video_index.json")
+MP3_CONVERT_INDEX = Mp3ConvertIndex(DOWNLOAD_DIR / "mp3_convert_index.json")
 ALLOWED_USER_IDS = {int(value) for value in os.getenv("ALLOWED_USER_IDS", "").split(",") if value.strip()}
 # Add each future platform implementation here.  The router keeps the bot and
 # queue independent from whether a plugin downloads video, images, or text.
@@ -135,6 +143,10 @@ SOURCES = SourceRegistry(
     ]
 )
 QUEUE_LOCK = asyncio.Lock()
+# Auxiliary audio work deliberately has its own queue. A long conversion or a
+# package installation must never delay normal media downloads.
+MP3_QUEUE_LOCK = asyncio.Lock()
+FFMPEG_INSTALL_LOCK = asyncio.Lock()
 POLLING_HEALTH_BY_BOT: dict[int, PollingHealth] = {}
 POLLING_HEALTH_CHECK_SECONDS = 30
 POLLING_STALL_SECONDS = 120
@@ -246,15 +258,24 @@ async def retry_telegram_call(
     return None
 
 
-async def reply_with_retry(message: Message, text: str, description: str) -> Message | None:
-    return await retry_telegram_call(lambda: message.reply_text(text), description)
+async def reply_with_retry(
+    message: Message,
+    text: str,
+    description: str,
+    parse_mode: str | None = None,
+) -> Message | None:
+    kwargs = {"parse_mode": parse_mode} if parse_mode else {}
+    return await retry_telegram_call(lambda: message.reply_text(text, **kwargs), description)
 
 
-async def update_status_with_retry(status: Message | None, text: str) -> Message | None:
+async def update_status_with_retry(
+    status: Message | None, text: str, parse_mode: str | None = None
+) -> Message | None:
     if status is None:
         return None
+    kwargs = {"parse_mode": parse_mode} if parse_mode else {}
     updated = await retry_telegram_call(
-        lambda: status.edit_text(text),
+        lambda: status.edit_text(text, **kwargs),
         "download status update",
     )
     return status if updated is not None else None
@@ -322,7 +343,7 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "Could not send queue status chat_id=%s; continuing download without a status message.",
             chat_id,
         )
-    finished: list[str] = []
+    finished: list[tuple[str, str | None]] = []
     failed: list[str] = []
     providers: set[str] = set()
     provider_notices: list[str] = []
@@ -359,9 +380,22 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     SOURCES.download, url, DOWNLOAD_DIR, title_hint
                 )
                 DOWNLOAD_INDEX.record(url, platform, media)
-                finished.extend(
-                    str(item.path.relative_to(DOWNLOAD_DIR)) for item in media
-                )
+                for item in media:
+                    relative_name = str(item.path.relative_to(DOWNLOAD_DIR))
+                    video_id = None
+                    if item.kind == MediaKind.VIDEO:
+                        try:
+                            video_id = VIDEO_INDEX.add(item.path)
+                        except (OSError, ValueError) as exc:
+                            # The ID is auxiliary metadata. The already saved
+                            # video remains a successful download if its index
+                            # cannot be updated.
+                            LOGGER.warning(
+                                "Could not assign video ID file=%s reason=%s",
+                                item.path.name,
+                                exc,
+                            )
+                    finished.append((relative_name, video_id))
                 providers.update(item.provider for item in media)
                 for item in media:
                     if item.provider_notice and item.provider_notice not in provider_notices:
@@ -387,7 +421,10 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     lines.extend(provider_notices)
     lines.extend(item_notices)
     if finished:
-        lines.extend(f"✓ {name}" for name in finished[:10])
+        for name, video_id in finished[:10]:
+            lines.append(f"✓ {name}")
+            if video_id:
+                lines.append(f"  视频 ID：{video_id}")
         if len(finished) > 10:
             lines.append(f"其余 {len(finished) - 10} 个文件已保存。")
     if failed:
@@ -396,9 +433,15 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         lines.append(f"已跳过 {skipped_duplicates} 条已下载链接。")
     lines.append(f"保存位置：{DOWNLOAD_DIR}")
     final_text = "\n".join(lines)
-    status = await update_status_with_retry(status, final_text)
+    final_html = _format_download_result_html(lines)
+    status = await update_status_with_retry(status, final_html, ParseMode.HTML)
     if status is None:
-        await reply_with_retry(message, final_text, "final download result reply")
+        await reply_with_retry(
+            message,
+            final_html,
+            "final download result reply",
+            ParseMode.HTML,
+        )
     LOGGER.info(
         "Finished download batch chat_id=%s files=%d failures=%d skipped_duplicates=%d",
         chat_id,
@@ -406,6 +449,136 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         len(failed),
         skipped_duplicates,
     )
+
+
+def _format_download_result_html(lines: list[str]) -> str:
+    """Render only generated video IDs as Telegram copyable code spans."""
+    formatted: list[str] = []
+    for line in lines:
+        if line.startswith("  视频 ID："):
+            video_id = line.removeprefix("  视频 ID：")
+            formatted.append(f"  视频 ID：<code>{html.escape(video_id)}</code>")
+        else:
+            formatted.append(html.escape(line))
+    return "\n".join(formatted)
+
+
+async def handle_mp3(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Convert one newly downloaded, indexed video to an MP3 on request."""
+    message = update.effective_message
+    user_id = update.effective_user.id if update.effective_user else None
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if not _authorised(update):
+        LOGGER.warning("Rejected unauthorized MP3 request chat_id=%s user_id=%s", chat_id, user_id)
+        await reply_with_retry(message, "你没有使用此机器人的权限。", "MP3 permission reply")
+        return
+    arguments = context.args or []
+    if len(arguments) != 1:
+        await reply_with_retry(message, "用法：/mp3 <视频 ID>", "MP3 usage reply")
+        return
+    video_id = VIDEO_INDEX.normalize(arguments[0])
+    if video_id is None:
+        await reply_with_retry(message, "视频 ID 格式无效。请复制下载结果中的 ID。", "MP3 invalid-ID reply")
+        return
+    source_path = VIDEO_INDEX.file_for(video_id)
+    if source_path is None:
+        await reply_with_retry(
+            message,
+            "未找到该视频 ID。只有新增下载的视频可以转换。",
+            "MP3 unknown-ID reply",
+        )
+        return
+    if not source_path.is_file():
+        await reply_with_retry(message, "该视频对应的本地文件已不存在。", "MP3 missing-file reply")
+        return
+
+    status = await reply_with_retry(message, f"正在转换 `{video_id}` 为 MP3…", "MP3 status reply")
+    async with MP3_QUEUE_LOCK:
+        existing_output = MP3_CONVERT_INDEX.output_for(video_id)
+        if existing_output and existing_output.is_file():
+            final_text = f"该视频已转换，已跳过：\n✓ {existing_output.relative_to(DOWNLOAD_DIR)}"
+            LOGGER.info("Skipped duplicate MP3 conversion id=%s output=%s", video_id, existing_output.name)
+        else:
+            if existing_output:
+                MP3_CONVERT_INDEX.discard(video_id)
+            try:
+                output_path = await asyncio.to_thread(Mp3Converter().convert, source_path)
+                MP3_CONVERT_INDEX.record(video_id, source_path, output_path)
+            except Mp3ConversionError as exc:
+                LOGGER.warning("MP3 conversion failed id=%s reason=%s", video_id, exc)
+                final_text = (
+                    _missing_ffmpeg_text()
+                    if "未找到 FFmpeg" in str(exc)
+                    else f"MP3 转换失败：{exc}"
+                )
+            except OSError as exc:
+                LOGGER.warning("MP3 conversion local failure id=%s reason=%s", video_id, exc)
+                final_text = f"MP3 转换失败：本地文件错误：{exc}"
+            else:
+                final_text = f"MP3 转换完成：\n✓ {output_path.relative_to(DOWNLOAD_DIR)}"
+                LOGGER.info("MP3 conversion finished id=%s output=%s", video_id, output_path.name)
+    status = await update_status_with_retry(status, final_text)
+    if status is None:
+        await reply_with_retry(message, final_text, "MP3 final result reply")
+
+
+def _missing_ffmpeg_text() -> str:
+    return (
+        "未找到 FFmpeg，MP3 转换暂不可用。普通视频下载不受影响。\n"
+        "可选：/ffmpeg self 查看自行安装方式；或 /ffmpeg auto 自动安装。"
+    )
+
+
+async def handle_ffmpeg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Offer manual instructions or perform an explicitly requested install."""
+    message = update.effective_message
+    user_id = update.effective_user.id if update.effective_user else None
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if not _authorised(update):
+        LOGGER.warning("Rejected unauthorized FFmpeg request chat_id=%s user_id=%s", chat_id, user_id)
+        await reply_with_retry(message, "你没有使用此机器人的权限。", "FFmpeg permission reply")
+        return
+    arguments = context.args or []
+    choice = arguments[0].lower() if len(arguments) == 1 else ""
+    if choice in {"self", "manual"}:
+        await reply_with_retry(
+            message,
+            "FFmpeg 仅用于 /mp3，普通下载不受影响。\n"
+            "请从 https://ffmpeg.org/download.html 安装，并确认命令行执行 ffmpeg -version 有输出；随后重启机器人。",
+            "FFmpeg manual-install reply",
+        )
+        return
+    if choice != "auto":
+        await reply_with_retry(
+            message,
+            "用法：/ffmpeg self（自行安装） 或 /ffmpeg auto（通过 Windows winget 自动安装）。",
+            "FFmpeg usage reply",
+        )
+        return
+
+    installer = FfmpegInstaller()
+    if installer.is_available():
+        await reply_with_retry(message, "已检测到 FFmpeg，可直接使用 /mp3 <视频 ID>。", "FFmpeg available reply")
+        return
+    status = await reply_with_retry(
+        message,
+        "正在按你的选择通过 Windows winget 安装 FFmpeg；普通下载继续正常运行…",
+        "FFmpeg install status reply",
+    )
+    async with FFMPEG_INSTALL_LOCK:
+        try:
+            await asyncio.to_thread(installer.install)
+        except FfmpegInstallError as exc:
+            LOGGER.warning("FFmpeg auto-install failed reason=%s", exc)
+            final_text = f"FFmpeg 自动安装失败：{exc}"
+        else:
+            final_text = (
+                "FFmpeg 自动安装命令已完成。请重启 videoscraper.bat 后使用 /mp3 <视频 ID>。"
+            )
+            LOGGER.info("FFmpeg auto-install completed")
+    status = await update_status_with_retry(status, final_text)
+    if status is None:
+        await reply_with_retry(message, final_text, "FFmpeg install final reply")
 
 
 def build_application(token: str, health: PollingHealth) -> Application:
@@ -420,6 +593,8 @@ def build_application(token: str, health: PollingHealth) -> Application:
     application = Application.builder().bot(bot).build()
     application.bot_data["polling_health"] = health
     application.add_error_handler(handle_application_error)
+    application.add_handler(CommandHandler("mp3", handle_mp3))
+    application.add_handler(CommandHandler("ffmpeg", handle_ffmpeg))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_links))
     if application.job_queue is None:
         raise RuntimeError("Telegram polling watchdog requires the job-queue dependency.")
