@@ -8,6 +8,7 @@
 
 - 小红书视频：`xiaohongshu.com`、`xhslink.com`、`xhslink.cn`
 - 抖音视频：`douyin.com`、`v.douyin.com`、`iesdouyin.com`
+- 抖音用户主页作品批量下载：`www.douyin.com/user/...`（需要本机一次性登录）
 - 皮皮虾视频：`pipix.com`、`h5.pipix.com`、`pipixia.com`
 - TikTok 视频：`tiktok.com`、`vm.tiktok.com`、`vt.tiktok.com`、`tiktokv.com`
 - X（Twitter）视频：`x.com`、`twitter.com`（含其子域名）
@@ -120,6 +121,33 @@ https://xhslink.cn/o/67C7RoWf5fZ
 ```text
 7.64 复制打开抖音，看看【作者的作品】 https://v.douyin.com/39SY8WZGBH8/ :8pm Z@z.te FhO:/ 04/22
 ```
+
+### 抖音用户主页批量下载
+
+发送抖音用户主页的完整链接，或抖音 App 复制的用户主页分享短链，即可下载该主页当前全部公开作品；它与单视频下载共用同一串行队列。例如：
+
+```text
+https://www.douyin.com/user/MS4wLjABAAAA...
+# 或用户主页分享短链：
+https://v.douyin.com/xxxxxxxxxxx/
+```
+
+首次使用前，在当前项目目录完成一次依赖安装：
+
+```powershell
+Set-Location D:\AI_Data\VideoScraper
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+```
+
+然后在本机执行一次以下命令并在弹出的窗口中完成抖音登录。登录助手会自动识别成功状态并保存 Cookie，不需要回到终端确认。Cookie 仅保存于本项目已忽略的 `runtime` 目录，不会进入 Git：
+
+```powershell
+Set-Location D:\AI_Data\VideoScraper
+python douyin_profile_login.py
+```
+
+批量任务会将视频保存到 `downloads\douyin_profiles`，使用独立 SQLite 历史记录实现增量下载：以后再次发送同一主页，只会下载新作品。昵称或 `@数字账号` 不能稳定替代主页链接；可改为复制用户主页的完整链接或主页分享短链。任务默认包括置顶作品，不会下载点赞、收藏或付费/受限内容。若 Telegram 显示登录状态失效，重新执行上面的登录命令即可。
 
 X（Twitter）帖文链接也可以直接发送，例如：
 

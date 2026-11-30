@@ -32,6 +32,7 @@ from polling_health import PollingHealth
 from source_registry import SourceRegistry
 from url_tools import extract_urls, title_hint_before_url
 from douyin_source import DouyinSource
+from douyin_profile_batch import DouyinProfileBatchDownloader
 from netease_music_source import NeteaseMusicSource
 from pipixia_source import PipixiaSource
 from tiktok_source import TikTokSource
@@ -142,6 +143,7 @@ SOURCES = SourceRegistry(
         InMp3Source(),
     ]
 )
+DOUYIN_PROFILE_BATCH = DouyinProfileBatchDownloader()
 QUEUE_LOCK = asyncio.Lock()
 # Auxiliary audio work deliberately has its own queue. A long conversion or a
 # package installation must never delay normal media downloads.
@@ -311,18 +313,40 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         LOGGER.debug("Ignored text message without links chat_id=%s user_id=%s", chat_id, user_id)
         return
 
-    supported_urls = [url for url in urls if SOURCES.supports(url)]
-    invalid_urls = [url for url in urls if not SOURCES.supports(url)]
+    profile_targets: dict[str, str] = {}
+    for url in urls:
+        if not (DOUYIN_PROFILE_BATCH.matches(url) or DOUYIN_PROFILE_BATCH.may_resolve_profile(url)):
+            continue
+        resolved = await asyncio.to_thread(DOUYIN_PROFILE_BATCH.resolve_profile_url, url)
+        if resolved:
+            profile_targets[url] = resolved
+
+    profile_urls = list(profile_targets)
+    supported_urls = [
+        url for url in urls if SOURCES.supports(url) and url not in profile_urls
+    ]
+    invalid_urls = [
+        url
+        for url in urls
+        if not SOURCES.supports(url) and url not in profile_targets
+    ]
+    queued_items = [
+        ("douyin_profile", profile_targets[url])
+        if url in profile_targets
+        else ("single", url)
+        for url in urls
+        if SOURCES.supports(url) or url in profile_targets
+    ]
     LOGGER.info(
         "Received links chat_id=%s user_id=%s message_id=%s total=%d supported=%d invalid=%d",
         chat_id,
         user_id,
         message.message_id,
         len(urls),
-        len(supported_urls),
+        len(queued_items),
         len(invalid_urls),
     )
-    if not supported_urls:
+    if not queued_items:
         LOGGER.warning("Rejected message with no whitelisted links chat_id=%s", chat_id)
         whitelist = "、".join(SOURCES.whitelist())
         await reply_with_retry(
@@ -332,7 +356,7 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    queue_text = f"发现 {len(supported_urls)} 个有效链接，已进入队列…"
+    queue_text = f"发现 {len(queued_items)} 个有效链接，已进入队列…"
     if invalid_urls:
         shown_urls = "\n".join(invalid_urls[:3])
         extra = "" if len(invalid_urls) <= 3 else f"\n另有 {len(invalid_urls) - 3} 条无效链接。"
@@ -348,16 +372,45 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     providers: set[str] = set()
     provider_notices: list[str] = []
     item_notices: list[str] = []
+    batch_summaries: list[str] = []
+    batch_file_count = 0
     skipped_duplicates = 0
-    LOGGER.info("Queued download batch chat_id=%s items=%d", chat_id, len(supported_urls))
+    LOGGER.info("Queued download batch chat_id=%s items=%d", chat_id, len(queued_items))
     async with QUEUE_LOCK:
-        LOGGER.info("Started download batch chat_id=%s items=%d", chat_id, len(supported_urls))
-        for index, url in enumerate(supported_urls, start=1):
+        LOGGER.info("Started download batch chat_id=%s items=%d", chat_id, len(queued_items))
+        for index, (item_type, url) in enumerate(queued_items, start=1):
             status = await update_status_with_retry(
                 status,
-                f"正在处理 {index}/{len(supported_urls)}…",
+                (
+                    f"正在批量下载抖音主页 {index}/{len(queued_items)}，请保持机器人运行…"
+                    if item_type == "douyin_profile"
+                    else f"正在处理 {index}/{len(queued_items)}…"
+                ),
             )
             try:
+                if item_type == "douyin_profile":
+                    result = await asyncio.to_thread(
+                        DOUYIN_PROFILE_BATCH.download, url, DOWNLOAD_DIR
+                    )
+                    for path in result.files:
+                        video_id = None
+                        if path.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".m4v"}:
+                            try:
+                                video_id = VIDEO_INDEX.add(path)
+                            except (OSError, ValueError) as exc:
+                                LOGGER.warning(
+                                    "Could not assign profile video ID file=%s reason=%s",
+                                    path.name,
+                                    exc,
+                                )
+                        batch_file_count += 1
+                    providers.add("本地抖音批量下载器")
+                    batch_summaries.extend(
+                        str(path.relative_to(DOWNLOAD_DIR)) for path in result.summary_paths
+                    )
+                    if not result.files:
+                        item_notices.append("抖音主页没有发现需要新增下载的作品。")
+                    continue
                 platform = SOURCES.source_name(url)
                 if DOWNLOAD_INDEX.contains(url):
                     skipped_duplicates += 1
@@ -373,7 +426,7 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     "Starting item chat_id=%s index=%d/%d title_hint=%s",
                     chat_id,
                     index,
-                    len(supported_urls),
+                    len(queued_items),
                     bool(title_hint),
                 )
                 media = await asyncio.to_thread(
@@ -415,11 +468,14 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 LOGGER.exception("Unexpected item failure chat_id=%s index=%d", chat_id, index)
                 failed.append(f"第 {index} 条：网络或下载服务异常")
 
-    lines = [f"处理完成：{len(finished)} 个文件"]
+    lines = [f"处理完成：{len(finished) + batch_file_count} 个文件"]
     if providers:
         lines.append(f"获取源：{'、'.join(sorted(providers))}")
     lines.extend(provider_notices)
     lines.extend(item_notices)
+    if batch_file_count:
+        lines.append(f"抖音主页批量下载：新增 {batch_file_count} 个文件。")
+    lines.extend(f"完整清单：{path}" for path in batch_summaries)
     if finished:
         for name, video_id in finished[:10]:
             lines.append(f"✓ {name}")

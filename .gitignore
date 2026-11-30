@@ -6,6 +6,12 @@
 # Runtime output
 downloads/
 logs/
+runtime/
+vendor/douyin_downloader/config/cookies.json
+vendor/douyin_downloader/.cookies.json
+vendor/douyin_downloader/Downloaded/
+vendor/douyin_downloader/logs/
+vendor/douyin_downloader/img/
 *.part
 
 # Python caches and virtual environments
