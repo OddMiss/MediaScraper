@@ -39,17 +39,22 @@ def available_path(destination: Path, title: str, extension: str) -> Path:
     return target
 
 
-def stream_to_file(url: str, target: Path) -> None:
-    """Save a cross-origin CDN URL using the same no-Referer behavior as the web UI."""
+def stream_to_file(
+    url: str, target: Path, headers: dict[str, str] | None = None
+) -> None:
+    """Save a CDN URL, optionally preserving headers required by its source page."""
     partial = target.with_name(f"{target.name}.part")
     bytes_written = 0
     LOGGER.info("Download started target=%s", target.name)
     try:
+        request_headers = {"User-Agent": "Mozilla/5.0"}
+        if headers:
+            request_headers.update(headers)
         with requests.get(
             url,
             stream=True,
             timeout=(15, 300),
-            headers={"User-Agent": "Mozilla/5.0"},
+            headers=request_headers,
         ) as response:
             response.raise_for_status()
             content_length = response.headers.get("content-length", "unknown")

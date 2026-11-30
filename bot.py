@@ -20,6 +20,7 @@ from telegram.request import HTTPXRequest
 from dotenv import load_dotenv
 
 from download_index import DownloadIndex
+from bilibili_source import BilibiliSource
 from inmp3_source import InMp3Source
 from media_types import SourceError
 from polling_health import PollingHealth
@@ -123,6 +124,7 @@ ALLOWED_USER_IDS = {int(value) for value in os.getenv("ALLOWED_USER_IDS", "").sp
 # queue independent from whether a plugin downloads video, images, or text.
 SOURCES = SourceRegistry(
     [
+        BilibiliSource(),
         XiaohongshuSource(),
         DouyinSource(),
         PipixiaSource(),
