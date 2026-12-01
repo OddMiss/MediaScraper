@@ -170,6 +170,9 @@ TELEGRAM_GET_UPDATES_CONNECTION_POOL_SIZE = 4
 TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS = 10
 TELEGRAM_MESSAGE_RETRY_ATTEMPTS = 3
 TELEGRAM_MESSAGE_RETRY_DELAY_SECONDS = 2
+# A status message is helpful, but it must never prevent a local download from
+# beginning when a proxy or Telegram connection stalls.
+TELEGRAM_STATUS_UPDATE_TIMEOUT_SECONDS = 12
 Result = TypeVar("Result")
 
 
@@ -292,10 +295,20 @@ async def update_status_with_retry(
     if status is None:
         return None
     kwargs = {"parse_mode": parse_mode} if parse_mode else {}
-    updated = await retry_telegram_call(
-        lambda: status.edit_text(text, **kwargs),
-        "download status update",
-    )
+    try:
+        updated = await asyncio.wait_for(
+            retry_telegram_call(
+                lambda: status.edit_text(text, **kwargs),
+                "download status update",
+            ),
+            timeout=TELEGRAM_STATUS_UPDATE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        LOGGER.warning(
+            "Telegram download status update timed out after %s seconds; continuing download.",
+            TELEGRAM_STATUS_UPDATE_TIMEOUT_SECONDS,
+        )
+        return None
     return status if updated is not None else None
 
 
@@ -483,6 +496,13 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
             try:
                 if item_type == "douyin_profile":
+                    LOGGER.info(
+                        "Launching Douyin profile batch chat_id=%s index=%d/%d profile=%s",
+                        chat_id,
+                        index,
+                        len(queued_items),
+                        url,
+                    )
                     result = await asyncio.to_thread(
                         DOUYIN_PROFILE_BATCH.download, url, DOWNLOAD_DIR
                     )
