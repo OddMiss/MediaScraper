@@ -140,14 +140,16 @@ python -m pip install -r requirements.txt
 python -m playwright install chromium
 ```
 
-然后在本机执行一次以下命令并在弹出的窗口中完成抖音登录。登录助手会自动识别成功状态并保存 Cookie，不需要回到终端确认。Cookie 仅保存于本项目已忽略的 `runtime` 目录，不会进入 Git：
+首次在 Telegram 群内发送主页链接时，如果这台运行机器尚未登录，机器人会提供“手动登录”和“自动打开扫码窗口”两个选项。选择后者会在运行机器打开浏览器，由你自行扫码；登录助手会自动识别成功状态并保存 Cookie，不需要回到终端确认。Cookie 仅保存于本项目已忽略的 `runtime` 目录，不会进入 Git。
+
+也可在本机手动执行以下命令：
 
 ```powershell
 Set-Location D:\AI_Data\VideoScraper
 python douyin_profile_login.py
 ```
 
-批量任务会将视频保存到 `downloads\douyin_profiles`，使用独立 SQLite 历史记录实现增量下载：以后再次发送同一主页，只会下载新作品。昵称或 `@数字账号` 不能稳定替代主页链接；可改为复制用户主页的完整链接或主页分享短链。任务默认包括置顶作品，不会下载点赞、收藏或付费/受限内容。若 Telegram 显示登录状态失效，重新执行上面的登录命令即可。
+批量任务会将视频保存到 `downloads\douyin_profiles`，使用独立 SQLite 历史记录实现增量下载：以后再次发送同一主页，只会下载新作品。昵称或 `@数字账号` 不能稳定替代主页链接；可改为复制用户主页的完整链接或主页分享短链。任务默认包括置顶作品，不会下载点赞、收藏或付费/受限内容。若 Telegram 显示登录状态失效，重新发送主页链接后按提示重新登录即可。
 
 X（Twitter）帖文链接也可以直接发送，例如：
 

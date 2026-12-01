@@ -8,16 +8,26 @@ import hashlib
 import html
 import logging
 import os
+import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
-from telegram import Message, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.error import NetworkError, TimedOut
 from telegram.constants import ParseMode
-from telegram.ext import Application, CommandHandler, ContextTypes, ExtBot, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ExtBot,
+    MessageHandler,
+    filters,
+)
 from telegram.request import HTTPXRequest
 from dotenv import load_dotenv
 
@@ -149,6 +159,7 @@ QUEUE_LOCK = asyncio.Lock()
 # package installation must never delay normal media downloads.
 MP3_QUEUE_LOCK = asyncio.Lock()
 FFMPEG_INSTALL_LOCK = asyncio.Lock()
+DOUYIN_LOGIN_PROCESS: subprocess.Popen[bytes] | None = None
 POLLING_HEALTH_BY_BOT: dict[int, PollingHealth] = {}
 POLLING_HEALTH_CHECK_SECONDS = 30
 POLLING_STALL_SECONDS = 120
@@ -265,8 +276,13 @@ async def reply_with_retry(
     text: str,
     description: str,
     parse_mode: str | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> Message | None:
-    kwargs = {"parse_mode": parse_mode} if parse_mode else {}
+    kwargs: dict[str, Any] = {}
+    if parse_mode:
+        kwargs["parse_mode"] = parse_mode
+    if reply_markup:
+        kwargs["reply_markup"] = reply_markup
     return await retry_telegram_call(lambda: message.reply_text(text, **kwargs), description)
 
 
@@ -300,6 +316,77 @@ def _authorised(update: Update) -> bool:
     return not ALLOWED_USER_IDS or (update.effective_user and update.effective_user.id in ALLOWED_USER_IDS)
 
 
+def _douyin_login_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("手动登录", callback_data="douyin_login:manual"),
+            InlineKeyboardButton("自动打开扫码窗口", callback_data="douyin_login:auto"),
+        ]]
+    )
+
+
+async def _send_douyin_login_prompt(message: Message) -> None:
+    await reply_with_retry(
+        message,
+        "检测到抖音用户主页下载，但这台电脑尚未登录抖音。\n"
+        "请选择登录方式；登录完成后重新发送主页链接即可开始下载。",
+        "Douyin login prompt reply",
+        reply_markup=_douyin_login_keyboard(),
+    )
+
+
+def _start_douyin_login_window() -> bool:
+    """Open one local QR-login helper process, returning false if it is already open."""
+    global DOUYIN_LOGIN_PROCESS
+    if DOUYIN_LOGIN_PROCESS is not None and DOUYIN_LOGIN_PROCESS.poll() is None:
+        return False
+    login_script = SCRIPT_DIR / "douyin_profile_login.py"
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    DOUYIN_LOGIN_PROCESS = subprocess.Popen(
+        [sys.executable, str(login_script)],
+        cwd=SCRIPT_DIR,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+    return True
+
+
+async def handle_douyin_login_choice(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle an explicit user's choice to start the local Douyin QR login."""
+    query = update.callback_query
+    if query is None:
+        return
+    await query.answer()
+    if not _authorised(update):
+        await query.message.reply_text("你没有使用此机器人的权限。")
+        return
+    if query.data == "douyin_login:manual":
+        await query.message.reply_text(
+            "请在运行机器的项目目录执行：\n"
+            "`python douyin_profile_login.py`\n\n"
+            "浏览器打开后请扫码登录。登录成功后窗口会自动关闭；再重新发送主页链接。",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+    if query.data == "douyin_login:auto":
+        try:
+            opened = _start_douyin_login_window()
+        except OSError as exc:
+            LOGGER.warning("Could not open Douyin login helper: %s", exc)
+            await query.message.reply_text("无法打开本机登录窗口，请选择手动登录后重试。")
+            return
+        text = (
+            "已在运行机器打开抖音登录窗口，请在该电脑浏览器中扫码。"
+            "登录成功后窗口会自动关闭；再重新发送主页链接。"
+            if opened
+            else "登录窗口已经打开，请在运行机器的浏览器中扫码完成登录。"
+        )
+        await query.message.reply_text(text)
+
+
 async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user_id = update.effective_user.id if update.effective_user else None
@@ -330,12 +417,15 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         for url in urls
         if not SOURCES.supports(url) and url not in profile_targets
     ]
+    # Check local login state only after a link has been identified as a
+    # Douyin profile. Normal single-video links never trigger this check.
+    profile_login_required = bool(profile_targets) and not DOUYIN_PROFILE_BATCH.has_login_cookie()
     queued_items = [
         ("douyin_profile", profile_targets[url])
         if url in profile_targets
         else ("single", url)
         for url in urls
-        if SOURCES.supports(url) or url in profile_targets
+        if SOURCES.supports(url) or (url in profile_targets and not profile_login_required)
     ]
     LOGGER.info(
         "Received links chat_id=%s user_id=%s message_id=%s total=%d supported=%d invalid=%d",
@@ -346,7 +436,11 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         len(queued_items),
         len(invalid_urls),
     )
+    if profile_login_required:
+        await _send_douyin_login_prompt(message)
     if not queued_items:
+        if profile_login_required:
+            return
         LOGGER.warning("Rejected message with no whitelisted links chat_id=%s", chat_id)
         whitelist = "、".join(SOURCES.whitelist())
         await reply_with_retry(
@@ -651,6 +745,7 @@ def build_application(token: str, health: PollingHealth) -> Application:
     application.add_error_handler(handle_application_error)
     application.add_handler(CommandHandler("mp3", handle_mp3))
     application.add_handler(CommandHandler("ffmpeg", handle_ffmpeg))
+    application.add_handler(CallbackQueryHandler(handle_douyin_login_choice, pattern=r"^douyin_login:"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_links))
     if application.job_queue is None:
         raise RuntimeError("Telegram polling watchdog requires the job-queue dependency.")

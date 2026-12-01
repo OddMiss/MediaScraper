@@ -143,8 +143,8 @@ class DouyinProfileBatchDownloader:
         """Dedicated cookie path for this integration (outside the repository)."""
         return self.runtime_dir / "config" / "cookies.json"
 
-    def _require_login_cookie(self) -> None:
-        """Fail before starting the long pager when this computer is not logged in."""
+    def has_login_cookie(self) -> bool:
+        """Return whether this computer has the cookies needed for profile batches."""
         try:
             raw = json.loads(self.cookie_path().read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -154,7 +154,11 @@ class DouyinProfileBatchDownloader:
             "sessionid", "sid_tt", "sid_guard"
         ))
         has_uifid = any(str(cookies.get(key) or "").strip() for key in ("UIFID", "UIFID_TEMP"))
-        if not (has_session and has_uifid):
+        return has_session and has_uifid
+
+    def _require_login_cookie(self) -> None:
+        """Fail before starting the long pager when this computer is not logged in."""
+        if not self.has_login_cookie():
             raise SourceError(
                 "此电脑尚未完成抖音登录。请在项目目录运行 "
                 "python douyin_profile_login.py，完成浏览器登录后再发送链接。"

@@ -128,6 +128,10 @@ def test_bot_routes_profile_link_to_batch_downloader(monkeypatch, tmp_path: Path
             return url if url == profile_url else None
 
         @staticmethod
+        def has_login_cookie() -> bool:
+            return True
+
+        @staticmethod
         def download(url: str, destination: Path) -> ProfileBatchResult:
             assert destination == tmp_path
             video.parent.mkdir(parents=True)
@@ -199,6 +203,10 @@ def test_bot_resolves_profile_share_short_link(monkeypatch, tmp_path: Path) -> N
             return profile_url if url == share_url else None
 
         @staticmethod
+        def has_login_cookie() -> bool:
+            return True
+
+        @staticmethod
         def download(url: str, destination: Path) -> ProfileBatchResult:
             assert url == profile_url
             video.parent.mkdir(parents=True)
@@ -239,3 +247,64 @@ def test_bot_resolves_profile_share_short_link(monkeypatch, tmp_path: Path) -> N
     asyncio.run(bot.handle_links(update, None))
 
     assert "本地抖音批量下载器" in message.status.text
+
+
+def test_bot_prompts_for_login_only_when_profile_batch_needs_it(monkeypatch, tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    import bot
+    from source_registry import SourceRegistry
+
+    profile_url = "https://www.douyin.com/user/MS4wLjABAAAA-demo"
+
+    class FakeProfileBatch:
+        @staticmethod
+        def matches(url: str) -> bool:
+            return url == profile_url
+
+        @staticmethod
+        def may_resolve_profile(url: str) -> bool:
+            return False
+
+        @staticmethod
+        def resolve_profile_url(url: str) -> str | None:
+            return url if url == profile_url else None
+
+        @staticmethod
+        def has_login_cookie() -> bool:
+            return False
+
+        @staticmethod
+        def download(url: str, destination: Path) -> ProfileBatchResult:
+            raise AssertionError("download must not start before login")
+
+    class Message:
+        text = profile_url
+        message_id = 1
+
+        def __init__(self):
+            self.replies: list[tuple[str, object]] = []
+
+        async def reply_text(self, text: str, **kwargs):
+            self.replies.append((text, kwargs.get("reply_markup")))
+            return SimpleNamespace(edit_text=None)
+
+    monkeypatch.setattr(bot, "SOURCES", SourceRegistry([]))
+    monkeypatch.setattr(bot, "DOUYIN_PROFILE_BATCH", FakeProfileBatch())
+    monkeypatch.setattr(bot, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(bot, "ALLOWED_USER_IDS", set())
+
+    message = Message()
+    update = SimpleNamespace(
+        effective_message=message,
+        effective_user=SimpleNamespace(id=1),
+        effective_chat=SimpleNamespace(id=2),
+    )
+    asyncio.run(bot.handle_links(update, None))
+
+    assert len(message.replies) == 1
+    text, markup = message.replies[0]
+    assert "尚未登录" in text
+    assert markup.inline_keyboard[0][0].callback_data == "douyin_login:manual"
+    assert markup.inline_keyboard[0][1].callback_data == "douyin_login:auto"
