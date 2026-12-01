@@ -99,33 +99,42 @@ class DouyinProfileBatchDownloader:
         output_dir.mkdir(parents=True, exist_ok=True)
         before = self._media_files(output_dir)
         config_path = self._write_job_config(profile_url, output_dir)
+        child_log_path = config_path.with_suffix(".log")
         child_env = os.environ.copy()
         # The external CLI prints Rich symbols such as "✓".  Its default
         # Windows console encoding can be GBK even when stdout is a pipe,
         # which raises UnicodeEncodeError before any download starts.
         child_env["PYTHONIOENCODING"] = "utf-8"
+        child_env["PYTHONUNBUFFERED"] = "1"
         child_env["RICH_FORCE_TERMINAL"] = "0"
         try:
-            completed = subprocess.run(
-                [sys.executable, str(run_script), "-c", str(config_path)],
-                cwd=self.downloader_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=child_env,
-                timeout=4 * 60 * 60,
-                check=False,
-            )
+            # The vendored downloader first enumerates every post and may use
+            # a visible browser fallback under risk control. Persist its live
+            # output immediately so a long task can be diagnosed without
+            # exposing cookies in Telegram or waiting for process completion.
+            with child_log_path.open("w", encoding="utf-8", newline="\n") as child_log:
+                completed = subprocess.run(
+                    [sys.executable, "-u", str(run_script), "-c", str(config_path)],
+                    cwd=self.downloader_dir,
+                    stdout=child_log,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=child_env,
+                    timeout=4 * 60 * 60,
+                    check=False,
+                )
         except subprocess.TimeoutExpired as exc:
             raise SourceError("抖音主页批量下载超时，已停止本次任务。") from exc
         except OSError as exc:
             raise SourceError(f"无法启动本地抖音批量下载器：{exc}") from exc
 
+        child_output = child_log_path.read_text(encoding="utf-8", errors="replace")
         if completed.returncode:
             if completed.returncode == 3:
                 raise SourceError("抖音登录状态失效，请先在本机重新登录后再试。")
-            detail = self._failure_detail(completed.stdout, completed.stderr)
+            detail = self._failure_detail(completed.stdout or child_output, completed.stderr or "")
             raise SourceError(f"抖音主页批量下载失败：{detail}")
 
         after = self._media_files(output_dir)

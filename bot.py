@@ -400,6 +400,39 @@ async def handle_douyin_login_choice(
         await query.message.reply_text(text)
 
 
+async def _download_douyin_profile_with_progress(
+    url: str,
+    status: Message | None,
+    *,
+    chat_id: int | None,
+    index: int,
+    total: int,
+):
+    """Keep profile enumeration observable without delaying the downloader."""
+    download_task = asyncio.create_task(
+        asyncio.to_thread(DOUYIN_PROFILE_BATCH.download, url, DOWNLOAD_DIR)
+    )
+    elapsed_seconds = 0
+    while not download_task.done():
+        done, _ = await asyncio.wait({download_task}, timeout=30)
+        if done:
+            break
+        elapsed_seconds += 30
+        LOGGER.info(
+            "Douyin profile batch is still preparing chat_id=%s index=%d/%d elapsed_seconds=%d",
+            chat_id,
+            index,
+            total,
+            elapsed_seconds,
+        )
+        status = await update_status_with_retry(
+            status,
+            f"正在获取抖音主页作品列表，已等待 {elapsed_seconds} 秒。"
+            "如运行机器弹出抖音验证浏览器，请完成验证后保持窗口打开。",
+        )
+    return await download_task
+
+
 async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user_id = update.effective_user.id if update.effective_user else None
@@ -503,8 +536,12 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                         len(queued_items),
                         url,
                     )
-                    result = await asyncio.to_thread(
-                        DOUYIN_PROFILE_BATCH.download, url, DOWNLOAD_DIR
+                    result = await _download_douyin_profile_with_progress(
+                        url,
+                        status,
+                        chat_id=chat_id,
+                        index=index,
+                        total=len(queued_items),
                     )
                     for path in result.files:
                         video_id = None
