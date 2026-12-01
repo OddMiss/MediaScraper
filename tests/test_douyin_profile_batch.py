@@ -41,6 +41,10 @@ def test_batch_config_is_incremental_and_reports_new_videos(monkeypatch, tmp_pat
     runtime_dir = tmp_path / "runtime"
     destination = tmp_path / "downloads"
     downloader = DouyinProfileBatchDownloader(downloader_dir, runtime_dir)
+    downloader.cookie_path().parent.mkdir(parents=True)
+    downloader.cookie_path().write_text(
+        '{"sessionid": "session", "UIFID": "uifid"}', encoding="utf-8"
+    )
 
     def fake_run(command, **kwargs):
         config_text = Path(command[-1]).read_text(encoding="utf-8")
@@ -70,6 +74,10 @@ def test_login_exit_code_has_clear_error(monkeypatch, tmp_path: Path) -> None:
     downloader_dir.mkdir()
     (downloader_dir / "run.py").touch()
     downloader = DouyinProfileBatchDownloader(downloader_dir, tmp_path / "runtime")
+    downloader.cookie_path().parent.mkdir(parents=True)
+    downloader.cookie_path().write_text(
+        '{"sessionid": "session", "UIFID": "uifid"}', encoding="utf-8"
+    )
     monkeypatch.setattr(
         "douyin_profile_batch.subprocess.run",
         lambda command, **kwargs: CompletedProcess(command, 3, "", "login required"),
@@ -84,6 +92,16 @@ def test_numeric_douyin_account_id_fails_without_starting_a_batch(tmp_path: Path
 
     with pytest.raises(SourceError, match="数字号"):
         downloader.download("https://www.douyin.com/user/75049348098", tmp_path / "downloads")
+
+
+def test_profile_batch_requires_local_douyin_login(tmp_path: Path) -> None:
+    downloader_dir = tmp_path / "downloader"
+    downloader_dir.mkdir()
+    (downloader_dir / "run.py").touch()
+    downloader = DouyinProfileBatchDownloader(downloader_dir, tmp_path / "runtime")
+
+    with pytest.raises(SourceError, match="尚未完成抖音登录"):
+        downloader.download("https://www.douyin.com/user/MS4wLjABAAAA-demo", tmp_path / "downloads")
 
 
 def test_bot_routes_profile_link_to_batch_downloader(monkeypatch, tmp_path: Path) -> None:

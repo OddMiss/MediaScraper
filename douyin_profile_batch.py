@@ -90,6 +90,7 @@ class DouyinProfileBatchDownloader:
                 "抖音数字号不能直接用于批量下载。请从浏览器地址栏复制该账号完整的 "
                 "https://www.douyin.com/user/MS4w... 主页链接。"
             )
+        self._require_login_cookie()
         run_script = self.downloader_dir / "run.py"
         if not run_script.is_file():
             raise SourceError("未找到本地抖音批量下载器，无法处理用户主页链接。")
@@ -141,6 +142,23 @@ class DouyinProfileBatchDownloader:
     def cookie_path(self) -> Path:
         """Dedicated cookie path for this integration (outside the repository)."""
         return self.runtime_dir / "config" / "cookies.json"
+
+    def _require_login_cookie(self) -> None:
+        """Fail before starting the long pager when this computer is not logged in."""
+        try:
+            raw = json.loads(self.cookie_path().read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+        cookies = raw if isinstance(raw, dict) else {}
+        has_session = any(str(cookies.get(key) or "").strip() for key in (
+            "sessionid", "sid_tt", "sid_guard"
+        ))
+        has_uifid = any(str(cookies.get(key) or "").strip() for key in ("UIFID", "UIFID_TEMP"))
+        if not (has_session and has_uifid):
+            raise SourceError(
+                "此电脑尚未完成抖音登录。请在项目目录运行 "
+                "python douyin_profile_login.py，完成浏览器登录后再发送链接。"
+            )
 
     def _write_job_config(self, url: str, output_dir: Path) -> Path:
         jobs_dir = self.runtime_dir / "jobs"
