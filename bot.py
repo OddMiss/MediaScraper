@@ -10,7 +10,6 @@ import logging
 import os
 import subprocess
 import sys
-import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
@@ -38,7 +37,6 @@ from inmp3_source import InMp3Source
 from media_types import MediaKind, SourceError
 from mp3_convert_index import Mp3ConvertIndex
 from mp3_converter import Mp3ConversionError, Mp3Converter
-from polling_health import PollingHealth
 from source_registry import SourceRegistry
 from url_tools import extract_urls, title_hint_before_url
 from douyin_source import DouyinSource
@@ -160,10 +158,6 @@ QUEUE_LOCK = asyncio.Lock()
 MP3_QUEUE_LOCK = asyncio.Lock()
 FFMPEG_INSTALL_LOCK = asyncio.Lock()
 DOUYIN_LOGIN_PROCESS: subprocess.Popen[bytes] | None = None
-POLLING_HEALTH_BY_BOT: dict[int, PollingHealth] = {}
-POLLING_HEALTH_CHECK_SECONDS = 30
-POLLING_STALL_SECONDS = 120
-POLLING_RESTART_DELAY_SECONDS = 5
 # Telegram gives getUpdates a one-connection pool by default. Keep several
 # slots available for a stuck long poll, its retry, and shutdown cleanup.
 TELEGRAM_GET_UPDATES_CONNECTION_POOL_SIZE = 4
@@ -174,17 +168,6 @@ TELEGRAM_MESSAGE_RETRY_DELAY_SECONDS = 2
 # beginning when a proxy or Telegram connection stalls.
 TELEGRAM_STATUS_UPDATE_TIMEOUT_SECONDS = 12
 Result = TypeVar("Result")
-
-
-class TrackingExtBot(ExtBot):
-    """Record polling activity so a hung proxy connection can be detected."""
-
-    async def get_updates(self, *args: Any, **kwargs: Any) -> tuple[Update, ...]:
-        health = POLLING_HEALTH_BY_BOT.get(id(self))
-        updates = await super().get_updates(*args, **kwargs)
-        if health:
-            health.record_success()
-        return updates
 
 
 class BotInstanceLock:
@@ -226,23 +209,6 @@ class BotInstanceLock:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CloseHandle(ctypes.c_void_p(self._handle))
         self._handle = None
-
-
-async def monitor_polling_health(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Rebuild the application if no polling request succeeds for too long."""
-    health = context.application.bot_data["polling_health"]
-    if not isinstance(health, PollingHealth) or not health.is_stalled(POLLING_STALL_SECONDS):
-        return
-
-    polling_task = getattr(context.application.updater, "_Updater__polling_task", None)
-    task_state = "ended" if polling_task and polling_task.done() else "stalled"
-    health.restart_requested = True
-    LOGGER.warning(
-        "Telegram polling has not succeeded for at least %s seconds (%s); rebuilding the connection.",
-        POLLING_STALL_SECONDS,
-        task_state,
-    )
-    context.application.stop_running()
 
 
 async def retry_telegram_call(
@@ -788,30 +754,20 @@ async def handle_ffmpeg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await reply_with_retry(message, final_text, "FFmpeg install final reply")
 
 
-def build_application(token: str, health: PollingHealth) -> Application:
-    bot = TrackingExtBot(
+def build_application(token: str) -> Application:
+    bot = ExtBot(
         token,
         get_updates_request=HTTPXRequest(
             connection_pool_size=TELEGRAM_GET_UPDATES_CONNECTION_POOL_SIZE,
             pool_timeout=TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS,
         ),
     )
-    POLLING_HEALTH_BY_BOT[id(bot)] = health
     application = Application.builder().bot(bot).build()
-    application.bot_data["polling_health"] = health
     application.add_error_handler(handle_application_error)
     application.add_handler(CommandHandler("mp3", handle_mp3))
     application.add_handler(CommandHandler("ffmpeg", handle_ffmpeg))
     application.add_handler(CallbackQueryHandler(handle_douyin_login_choice, pattern=r"^douyin_login:"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_links))
-    if application.job_queue is None:
-        raise RuntimeError("Telegram polling watchdog requires the job-queue dependency.")
-    application.job_queue.run_repeating(
-        monitor_polling_health,
-        interval=POLLING_HEALTH_CHECK_SECONDS,
-        first=POLLING_HEALTH_CHECK_SECONDS,
-        name="polling-health-monitor",
-    )
     return application
 
 
@@ -820,9 +776,8 @@ def run_application(application: Application) -> None:
     application.run_polling(
         allowed_updates=Update.ALL_TYPES,
         bootstrap_retries=-1,
-        # The watchdog deliberately starts a fresh application after a stalled
-        # connection. Keeping this loop open lets the next polling lifecycle
-        # reuse it instead of failing with "RuntimeError: Event loop is closed".
+        # Keep the event loop available for the Telegram library's own
+        # automatic network retries.
         close_loop=False,
     )
 
@@ -850,22 +805,9 @@ def main() -> None:
             [source.name for source in SOURCES.sources],
             bool(ALLOWED_USER_IDS),
         )
-        while True:
-            health = PollingHealth()
-            application = build_application(token, health)
-            try:
-                run_application(application)
-            finally:
-                POLLING_HEALTH_BY_BOT.pop(id(application.bot), None)
-
-            if not health.restart_requested:
-                LOGGER.info("Bot process stopped")
-                break
-            LOGGER.warning(
-                "Restarting Telegram application in %s seconds.",
-                POLLING_RESTART_DELAY_SECONDS,
-            )
-            time.sleep(POLLING_RESTART_DELAY_SECONDS)
+        application = build_application(token)
+        run_application(application)
+        LOGGER.info("Bot process stopped")
     finally:
         instance_lock.release()
 
