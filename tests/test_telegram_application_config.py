@@ -30,3 +30,26 @@ def test_polling_restart_keeps_the_event_loop_open() -> None:
 
     assert application.kwargs["close_loop"] is False
     assert application.kwargs["bootstrap_retries"] == -1
+
+
+def test_post_initialize_registers_recovery_job_without_creating_a_task() -> None:
+    class FakeJobQueue:
+        callback: object | None = None
+        kwargs: dict[str, object] | None = None
+
+        def run_once(self, callback: object, **kwargs: object) -> None:
+            self.callback = callback
+            self.kwargs = kwargs
+
+    class FakeApplication:
+        job_queue = FakeJobQueue()
+
+    import asyncio
+
+    asyncio.run(bot.post_initialize(FakeApplication()))  # type: ignore[arg-type]
+
+    assert FakeApplication.job_queue.callback is bot._run_startup_download_recovery
+    assert FakeApplication.job_queue.kwargs == {
+        "when": 0,
+        "name": "startup-download-recovery",
+    }

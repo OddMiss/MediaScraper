@@ -916,8 +916,28 @@ def build_application(token: str) -> Application:
 
 
 async def post_initialize(application: Application) -> None:
-    """Schedule recovery after Telegram's client has initialized."""
-    application.create_task(_recover_interrupted_downloads(application))
+    """Register recovery to run after the Telegram application is running.
+
+    ``post_init`` itself runs before :meth:`Application.start`.  Creating an
+    application task there leaves it outside PTB's lifecycle and emits a
+    warning.  A one-off job is registered here and begins only after PTB starts
+    its job queue, so shutdown and errors remain managed by the application.
+    """
+    if application.job_queue is None:
+        LOGGER.error("Telegram job queue is unavailable; pending downloads cannot auto-resume.")
+        return
+    application.job_queue.run_once(
+        _run_startup_download_recovery,
+        when=0,
+        name="startup-download-recovery",
+    )
+
+
+async def _run_startup_download_recovery(
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Job-queue entry point for recovery after the app has fully started."""
+    await _recover_interrupted_downloads(context.application)
 
 
 def run_application(application: Application) -> None:
