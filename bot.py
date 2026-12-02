@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import faulthandler
 import hashlib
 import html
 import logging
 import os
 import subprocess
 import sys
+import traceback
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +33,7 @@ from telegram.request import HTTPXRequest
 from dotenv import load_dotenv
 
 from download_index import DownloadIndex
+from download_queue import DownloadQueue, QueuedDownload
 from bilibili_source import BilibiliSource
 from ffmpeg_installer import FfmpegInstallError, FfmpegInstaller
 from inmp3_source import InMp3Source
@@ -52,6 +55,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 LOG_DIR = SCRIPT_DIR / "logs"
 LOG_DIR.mkdir(exist_ok=True)
 LOG_PATH = LOG_DIR / f"{datetime.now():%Y%m%d_%H%M%S_%f}.log"
+FATAL_LOG_PATH = LOG_DIR / f"fatal_{datetime.now():%Y%m%d_%H%M%S_%f}.log"
+_FATAL_LOG_STREAM = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -136,6 +141,7 @@ DOWNLOAD_DIR = SCRIPT_DIR / "downloads"
 DOWNLOAD_INDEX = DownloadIndex(DOWNLOAD_DIR / "index.json")
 VIDEO_INDEX = VideoIndex(DOWNLOAD_DIR / "video_index.json")
 MP3_CONVERT_INDEX = Mp3ConvertIndex(DOWNLOAD_DIR / "mp3_convert_index.json")
+DOWNLOAD_QUEUE = DownloadQueue(SCRIPT_DIR / "runtime" / "download_tasks.sqlite3")
 ALLOWED_USER_IDS = {int(value) for value in os.getenv("ALLOWED_USER_IDS", "").split(",") if value.strip()}
 # Add each future platform implementation here.  The router keeps the bot and
 # queue independent from whether a plugin downloads video, images, or text.
@@ -168,6 +174,29 @@ TELEGRAM_MESSAGE_RETRY_DELAY_SECONDS = 2
 # beginning when a proxy or Telegram connection stalls.
 TELEGRAM_STATUS_UPDATE_TIMEOUT_SECONDS = 12
 Result = TypeVar("Result")
+
+
+def _configure_fault_logging() -> None:
+    """Keep a separate report for interpreter-level crashes when possible."""
+    global _FATAL_LOG_STREAM
+    try:
+        _FATAL_LOG_STREAM = FATAL_LOG_PATH.open("a", encoding="utf-8")
+        faulthandler.enable(_FATAL_LOG_STREAM, all_threads=True)
+    except (OSError, RuntimeError) as exc:
+        LOGGER.warning("Could not enable native crash diagnostics: %s", exc)
+
+
+def _write_fatal_report(exc: BaseException) -> None:
+    """Store a traceback in a separate file without printing it to the console."""
+    try:
+        with FATAL_LOG_PATH.open("a", encoding="utf-8") as stream:
+            stream.write(f"{datetime.now().isoformat()} unexpected bot termination\n")
+            traceback.print_exception(type(exc), exc, exc.__traceback__, file=stream)
+            stream.write("\n")
+    except OSError:
+        # Logging the original exception to the console would leak an unwanted
+        # traceback; the concise lifecycle warning below is still available.
+        pass
 
 
 class BotInstanceLock:
@@ -462,6 +491,21 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
+    # Save normal media links *before* replying or starting their network
+    # download. If Python is killed later, the next process receives the
+    # original link and can resolve a fresh CDN URL instead of losing the job.
+    persistent_task_ids: dict[int, str] = {}
+    for queue_index, (item_type, url) in enumerate(queued_items, start=1):
+        if item_type != "single" or DOWNLOAD_INDEX.contains(url):
+            continue
+        persistent_task_ids[queue_index] = DOWNLOAD_QUEUE.enqueue_or_get_active(
+            chat_id=chat_id,
+            message_id=message.message_id,
+            source_url=url,
+            platform=SOURCES.source_name(url),
+            title_hint=title_hint_before_url(message.text or "", url),
+        )
+
     queue_text = f"发现 {len(queued_items)} 个有效链接，已进入队列…"
     if invalid_urls:
         shown_urls = "\n".join(invalid_urls[:3])
@@ -485,6 +529,7 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     async with QUEUE_LOCK:
         LOGGER.info("Started download batch chat_id=%s items=%d", chat_id, len(queued_items))
         for index, (item_type, url) in enumerate(queued_items, start=1):
+            persistent_task_id = persistent_task_ids.get(index)
             status = await update_status_with_retry(
                 status,
                 (
@@ -546,6 +591,8 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     len(queued_items),
                     bool(title_hint),
                 )
+                if persistent_task_id is not None:
+                    DOWNLOAD_QUEUE.mark_running(persistent_task_id)
                 media = await asyncio.to_thread(
                     SOURCES.download, url, DOWNLOAD_DIR, title_hint
                 )
@@ -572,6 +619,8 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                         provider_notices.append(item.provider_notice)
                     if item.notice and item.notice not in item_notices:
                         item_notices.append(item.notice)
+                if persistent_task_id is not None:
+                    DOWNLOAD_QUEUE.mark_completed(persistent_task_id)
                 LOGGER.info(
                     "Completed item chat_id=%s index=%d files=%s",
                     chat_id,
@@ -579,9 +628,13 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     [item.path.name for item in media],
                 )
             except SourceError as exc:
+                if persistent_task_id is not None:
+                    DOWNLOAD_QUEUE.mark_failed(persistent_task_id, str(exc))
                 failed.append(f"第 {index} 条：{exc}")
                 LOGGER.warning("Item failed chat_id=%s index=%d reason=%s", chat_id, index, exc)
             except Exception:
+                if persistent_task_id is not None:
+                    DOWNLOAD_QUEUE.mark_failed(persistent_task_id, "网络或下载服务异常")
                 LOGGER.exception("Unexpected item failure chat_id=%s index=%d", chat_id, index)
                 failed.append(f"第 {index} 条：网络或下载服务异常")
 
@@ -634,6 +687,97 @@ def _format_download_result_html(lines: list[str]) -> str:
         else:
             formatted.append(html.escape(line))
     return "\n".join(formatted)
+
+
+async def _send_recovery_result(
+    application: Application,
+    task: QueuedDownload,
+    lines: list[str],
+) -> None:
+    """Notify the original chat after a locally persisted task is recovered."""
+    text = _format_download_result_html(lines)
+    await retry_telegram_call(
+        lambda: application.bot.send_message(
+            chat_id=task.chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+        ),
+        "recovered download result reply",
+    )
+
+
+async def _recover_interrupted_downloads(application: Application) -> None:
+    """Resume pending work left by a terminated previous bot process."""
+    tasks = DOWNLOAD_QUEUE.recoverable_tasks()
+    if not tasks:
+        return
+    LOGGER.warning("Recovering %d unfinished download task(s) from local queue.", len(tasks))
+    async with QUEUE_LOCK:
+        for task in tasks:
+            DOWNLOAD_QUEUE.mark_running(task.id)
+            try:
+                if DOWNLOAD_INDEX.contains(task.source_url):
+                    DOWNLOAD_QUEUE.mark_completed(task.id)
+                    LOGGER.info(
+                        "Recovered task was already saved task_id=%s platform=%s",
+                        task.id,
+                        task.platform,
+                    )
+                    await _send_recovery_result(
+                        application,
+                        task,
+                        ["机器人重启后已确认此前任务已完成，无需重复下载。"],
+                    )
+                    continue
+
+                LOGGER.info(
+                    "Resuming persisted download task_id=%s platform=%s attempts_before=%d",
+                    task.id,
+                    task.platform,
+                    task.attempts,
+                )
+                media = await asyncio.to_thread(
+                    SOURCES.download,
+                    task.source_url,
+                    DOWNLOAD_DIR,
+                    task.title_hint,
+                )
+                DOWNLOAD_INDEX.record(task.source_url, task.platform, media)
+                lines = ["机器人重启后已恢复并完成下载："]
+                for item in media:
+                    relative_name = str(item.path.relative_to(DOWNLOAD_DIR))
+                    lines.append(f"✓ {relative_name}")
+                    if item.kind == MediaKind.VIDEO:
+                        try:
+                            video_id = VIDEO_INDEX.add(item.path)
+                        except (OSError, ValueError) as exc:
+                            LOGGER.warning(
+                                "Could not assign recovered video ID file=%s reason=%s",
+                                item.path.name,
+                                exc,
+                            )
+                        else:
+                            lines.append(f"  视频 ID：{video_id}")
+                lines.append(f"保存位置：{DOWNLOAD_DIR}")
+                DOWNLOAD_QUEUE.mark_completed(task.id)
+                LOGGER.info("Recovered download task completed task_id=%s", task.id)
+                await _send_recovery_result(application, task, lines)
+            except SourceError as exc:
+                DOWNLOAD_QUEUE.mark_failed(task.id, str(exc))
+                LOGGER.warning("Recovered download task failed task_id=%s reason=%s", task.id, exc)
+                await _send_recovery_result(
+                    application,
+                    task,
+                    [f"机器人重启后恢复下载失败：{exc}"],
+                )
+            except Exception:
+                DOWNLOAD_QUEUE.mark_failed(task.id, "网络或下载服务异常")
+                LOGGER.exception("Unexpected recovered download failure task_id=%s", task.id)
+                await _send_recovery_result(
+                    application,
+                    task,
+                    ["机器人重启后恢复下载失败：网络或下载服务异常。"],
+                )
 
 
 async def handle_mp3(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -762,13 +906,18 @@ def build_application(token: str) -> Application:
             pool_timeout=TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS,
         ),
     )
-    application = Application.builder().bot(bot).build()
+    application = Application.builder().bot(bot).post_init(post_initialize).build()
     application.add_error_handler(handle_application_error)
     application.add_handler(CommandHandler("mp3", handle_mp3))
     application.add_handler(CommandHandler("ffmpeg", handle_ffmpeg))
     application.add_handler(CallbackQueryHandler(handle_douyin_login_choice, pattern=r"^douyin_login:"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_links))
     return application
+
+
+async def post_initialize(application: Application) -> None:
+    """Schedule recovery after Telegram's client has initialized."""
+    application.create_task(_recover_interrupted_downloads(application))
 
 
 def run_application(application: Application) -> None:
@@ -782,20 +931,22 @@ def run_application(application: Application) -> None:
     )
 
 
-def main() -> None:
+def main() -> int:
+    _configure_fault_logging()
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
-        raise RuntimeError("请先设置 TELEGRAM_BOT_TOKEN 环境变量。")
+        LOGGER.error("TELEGRAM_BOT_TOKEN is not configured; bot cannot start.")
+        return 1
     instance_lock = BotInstanceLock(token)
     try:
         if not instance_lock.acquire():
             LOGGER.warning(
                 "Another bot process is already polling with this Telegram token; exiting."
             )
-            return
+            return 3
     except OSError as exc:
         LOGGER.error("Could not acquire the single-instance lock: %s", exc)
-        return
+        return 1
 
     try:
         LOGGER.info(
@@ -807,10 +958,28 @@ def main() -> None:
         )
         application = build_application(token)
         run_application(application)
-        LOGGER.info("Bot process stopped")
+        if DOWNLOAD_QUEUE.has_active_tasks():
+            LOGGER.warning(
+                "Bot polling ended while downloads were still active; launcher should restart it."
+            )
+            return 2
+        LOGGER.info("Bot process stopped normally")
+        return 0
+    except KeyboardInterrupt:
+        LOGGER.info("Bot process stopped by keyboard interrupt")
+        return 0
+    except BaseException as exc:
+        _write_fatal_report(exc)
+        LOGGER.error(
+            "Bot process stopped unexpectedly type=%s reason=%s; diagnostic=%s",
+            type(exc).__name__,
+            exc,
+            FATAL_LOG_PATH,
+        )
+        return 1
     finally:
         instance_lock.release()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

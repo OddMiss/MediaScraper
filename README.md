@@ -80,7 +80,7 @@ Telegram 群消息
    .\videoscraper.bat
    ```
 
-   `videoscraper.bat` 会启动机器人主程序；关闭该窗口即可停止服务。
+   `videoscraper.bat` 会启动机器人主程序；关闭该窗口即可停止服务。若 Python 因异常退出，启动器会自动重启，并从本地任务队列恢复未完成的普通媒体链接下载。
 
 媒体固定保存到项目目录下的 `downloads` 文件夹，无需配置绝对路径。
 
