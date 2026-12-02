@@ -10,7 +10,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from media_types import DownloadedMedia, SourceError
+from media_types import DownloadedMedia, SourceError, TransientSourceError
 from source_catalog import create_source_registry
 
 
@@ -63,6 +63,10 @@ def run(request_path: Path) -> int:
         media = create_source_registry().download(url, destination, title_hint)
         _write_json(result_path, {"status": "success", "media": [_serialize(item) for item in media]})
         logger.info("Worker completed files=%s", [item.path.name for item in media])
+        return 0
+    except TransientSourceError as exc:
+        logger.warning("Worker transient source failure: %s", exc)
+        _write_json(result_path, {"status": "transient_source_error", "reason": str(exc)})
         return 0
     except SourceError as exc:
         logger.warning("Worker source failure: %s", exc)

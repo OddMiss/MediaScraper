@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 import requests
 
 from bilibili_client import Bili23Client, BilibiliError, ParseDockClient, TapSaveClient
-from media_types import DownloadedMedia, MediaKind, SourceError
+from media_types import DownloadedMedia, MediaKind, SourceError, TransientSourceError
 from storage import available_path, safe_stem, stream_to_file
 
 LOGGER = logging.getLogger(__name__)
@@ -65,6 +65,12 @@ class BilibiliSource:
                 reason = str(exc)
             except requests.RequestException as exc:
                 reason = f"媒体文件请求失败：{exc.__class__.__name__}"
+                if _retryable_media_error(exc):
+                    # The official CDN supplied a playable file but the
+                    # connection dropped. Do not waste the preserved .part
+                    # file by falling through to a third-party resolver; a
+                    # fresh worker can resume this same file with Range.
+                    raise TransientSourceError(f"B站媒体连接暂时中断：{reason}") from exc
             except OSError as exc:
                 reason = f"本地保存失败：{exc}"
             provider = getattr(client, "PROVIDER", client.__class__.__name__)
@@ -73,4 +79,38 @@ class BilibiliSource:
         detail = "；".join(dict.fromkeys(errors))
         if not tap_save_key:
             detail += "；TapSave 备用源未配置。"
+        if any(_is_transient_reason(reason) for reason in errors):
+            raise TransientSourceError(f"B站服务暂时不可用：{detail}")
         raise SourceError(f"B站视频下载失败：{detail}")
+
+
+def _retryable_media_error(exc: requests.RequestException) -> bool:
+    return isinstance(
+        exc,
+        (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+        ),
+    ) or (
+        isinstance(exc, requests.exceptions.HTTPError)
+        and exc.response is not None
+        and 500 <= exc.response.status_code < 600
+    )
+
+
+def _is_transient_reason(reason: str) -> bool:
+    lowered = reason.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "proxyerror",
+            "connection",
+            "timed out",
+            "timeout",
+            "503",
+            "502",
+            "504",
+            "请求失败",
+        )
+    )

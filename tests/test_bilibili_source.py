@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from bilibili_source import BilibiliSource
-from media_types import MediaKind, SourceError
+from media_types import MediaKind, SourceError, TransientSourceError
 
 
 def test_bilibili_source_matches_only_supported_domains() -> None:
@@ -68,3 +68,34 @@ def test_bilibili_source_uses_parsedock_after_primary_failure(monkeypatch, tmp_p
 def test_bilibili_source_rejects_unrelated_url(tmp_path: Path) -> None:
     with pytest.raises(SourceError, match="仅支持 B站"):
         BilibiliSource().download("https://example.com/video", tmp_path)
+
+
+def test_bilibili_source_retries_primary_after_transient_media_drop(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        "bilibili_source.Bili23Client",
+        lambda: SimpleNamespace(
+            parse=lambda url: SimpleNamespace(
+                title="B站作品",
+                url="https://cdn.example/video.mp4",
+                provider="B站公开播放接口（Bili23 方案）",
+                provider_notice=None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "bilibili_source.ParseDockClient",
+        lambda: pytest.fail("temporary CDN failures should not switch providers"),
+    )
+    import requests
+
+    monkeypatch.setattr(
+        "bilibili_source.stream_to_file",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            requests.exceptions.ChunkedEncodingError("connection dropped")
+        ),
+    )
+
+    with pytest.raises(TransientSourceError, match="媒体连接暂时中断"):
+        BilibiliSource().download("https://www.bilibili.com/video/BV1kF411f7xK", tmp_path)

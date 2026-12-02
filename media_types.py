@@ -30,6 +30,10 @@ class SourceError(RuntimeError):
     """An expected error while a source plugin is processing a URL."""
 
 
+class TransientSourceError(SourceError):
+    """A source failure that is safe to retry without discarding partial work."""
+
+
 class MediaSource(Protocol):
     """A platform-specific downloader, e.g. Xiaohongshu or Bilibili."""
 

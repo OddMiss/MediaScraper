@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from media_types import DownloadedMedia, MediaKind, SourceError
+from media_types import DownloadedMedia, MediaKind, SourceError, TransientSourceError
 
 LOGGER = logging.getLogger(__name__)
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -20,6 +20,8 @@ WORKER_SCRIPT = SCRIPT_DIR / "media_worker.py"
 WORKER_RUNTIME_DIR = SCRIPT_DIR / "runtime" / "media_workers"
 WORKER_RETRY_ATTEMPTS = 3
 WORKER_RETRY_DELAY_SECONDS = 3
+TRANSIENT_SOURCE_RETRY_ATTEMPTS = 6
+TRANSIENT_SOURCE_RETRY_DELAY_SECONDS = 10
 
 
 def download_in_worker(
@@ -54,7 +56,7 @@ def download_in_worker(
         },
     )
 
-    for attempt in range(1, WORKER_RETRY_ATTEMPTS + 1):
+    for attempt in range(1, TRANSIENT_SOURCE_RETRY_ATTEMPTS + 1):
         result_path.unlink(missing_ok=True)
         completed = _run_worker(request_path, log_path)
         payload = _read_result(result_path)
@@ -62,6 +64,24 @@ def download_in_worker(
             status = payload.get("status")
             if status == "success":
                 return _deserialize_media(payload.get("media"), destination)
+            if status == "transient_source_error":
+                reason = str(payload.get("reason") or "下载连接暂时中断。")
+                if attempt < TRANSIENT_SOURCE_RETRY_ATTEMPTS:
+                    delay = TRANSIENT_SOURCE_RETRY_DELAY_SECONDS * attempt
+                    LOGGER.warning(
+                        "Media worker reported a temporary source failure task_id=%s "
+                        "attempt=%d/%d reason=%s; retrying in %s seconds.",
+                        worker_id,
+                        attempt,
+                        TRANSIENT_SOURCE_RETRY_ATTEMPTS,
+                        reason,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise TransientSourceError(
+                    f"下载连接多次中断，已保留断点文件等待后续恢复：{reason}"
+                )
             reason = str(payload.get("reason") or "下载子进程没有提供失败原因。")
             if status == "source_error":
                 raise SourceError(reason)

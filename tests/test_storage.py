@@ -101,3 +101,33 @@ def test_stream_to_file_removes_partial_after_non_retryable_failure(monkeypatch,
         storage.stream_to_file("https://cdn.example/forbidden.mp4", target)
 
     assert not target.with_name("forbidden.mp4.part").exists()
+
+
+def test_stream_to_file_keeps_partial_after_exhausted_transient_failures(
+    monkeypatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "interrupted.mp4"
+    responses = iter(
+        [
+            _Response(
+                200,
+                [b"partial", requests.exceptions.ChunkedEncodingError("connection dropped")],
+                {"content-length": "99"},
+            ),
+            *[
+                _Response(
+                    206,
+                    [requests.exceptions.ChunkedEncodingError("connection dropped")],
+                    {"content-length": "92"},
+                )
+                for _ in range(storage.DOWNLOAD_RETRY_ATTEMPTS - 1)
+            ],
+        ]
+    )
+    monkeypatch.setattr(storage.requests, "get", lambda *args, **kwargs: next(responses))
+    monkeypatch.setattr(storage.time, "sleep", lambda seconds: None)
+
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        storage.stream_to_file("https://cdn.example/interrupted.mp4", target)
+
+    assert target.with_name("interrupted.mp4.part").read_bytes() == b"partial"

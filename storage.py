@@ -111,7 +111,8 @@ def stream_to_file(
             return
         except requests.RequestException as exc:
             bytes_written = partial.stat().st_size if partial.exists() else 0
-            if attempt < DOWNLOAD_RETRY_ATTEMPTS and _retryable_download_error(exc):
+            retryable = _retryable_download_error(exc)
+            if attempt < DOWNLOAD_RETRY_ATTEMPTS and retryable:
                 LOGGER.warning(
                     "Download interrupted target=%s attempt=%d/%d bytes_written=%d reason=%s; resuming in %s seconds.",
                     target.name,
@@ -123,13 +124,20 @@ def stream_to_file(
                 )
                 time.sleep(DOWNLOAD_RETRY_DELAY_SECONDS * attempt)
                 continue
-            partial.unlink(missing_ok=True)
+            # Retain a partial file after exhausting transient retries. The
+            # caller may restart in a fresh worker later, and the CDN's Range
+            # support lets that process continue instead of discarding hours
+            # of progress. Invalid/forbidden responses still remove it.
+            retained = retryable and partial.exists()
+            if not retained:
+                partial.unlink(missing_ok=True)
             LOGGER.warning(
-                "Download failed target=%s attempts=%d bytes_written=%d reason=%s",
+                "Download failed target=%s attempts=%d bytes_written=%d reason=%s partial_retained=%s",
                 target.name,
                 attempt,
                 bytes_written,
                 exc.__class__.__name__,
+                retained,
             )
             raise
         except OSError as exc:
