@@ -217,7 +217,10 @@ MP3 会保存到视频同一目录，并使用相同文件名（例如 `示例�
 bot.py                 Telegram 消息入口、权限校验、全局串行队列
 url_tools.py           从普通文本提取并去重 HTTP(S) 链接
 source_registry.py     按 URL 选择已注册的平台插件
+source_catalog.py      单链接来源插件的统一注册表
 media_types.py         插件通用接口与视频/音频/图片/文字结果类型
+media_worker.py        独立子进程：实际解析并下载一个普通媒体链接
+media_worker_client.py 主机器人调用子进程、自动重试并保留诊断记录
 storage.py             安全命名、同名避让、通用流式保存
 download_index.py      已成功下载链接的持久化去重索引
 video_index.py         新下载视频的短 ID 与文件映射
@@ -247,6 +250,7 @@ tests/                 无需网络与真实 Token 的单元测试
 downloads/             本地下载结果（运行时自动创建）
 downloads/index.json   已成功下载的链接、平台、时间及文件名索引
 logs/                  每次启动生成一个时间戳日志文件
+runtime/media_workers/ 每个下载子进程的请求、结果和诊断日志（本地运行数据）
 ```
 
 ## 开发与提交

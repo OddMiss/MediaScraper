@@ -61,6 +61,13 @@ def _configure_indexes(monkeypatch, tmp_path: Path) -> None:
 def test_new_video_download_result_includes_copyable_video_id(monkeypatch, tmp_path: Path) -> None:
     _configure_indexes(monkeypatch, tmp_path)
     monkeypatch.setattr(bot, "SOURCES", SourceRegistry([_VideoSource()]))
+    monkeypatch.setattr(
+        bot,
+        "download_in_worker",
+        lambda url, destination, title_hint=None, **_kwargs: bot.SOURCES.download(
+            url, destination, title_hint
+        ),
+    )
     message = _Message("https://video.example/one")
     update = SimpleNamespace(
         effective_message=message,

@@ -71,6 +71,13 @@ def test_bot_reports_skipped_preview_in_playlist(monkeypatch, tmp_path: Path) ->
 
     monkeypatch.setattr("netease_music_source.stream_to_file", save_audio)
     monkeypatch.setattr(bot, "SOURCES", SourceRegistry([NeteaseMusicSource()]))
+    monkeypatch.setattr(
+        bot,
+        "download_in_worker",
+        lambda url, destination, title_hint=None, **_kwargs: bot.SOURCES.download(
+            url, destination, title_hint
+        ),
+    )
     monkeypatch.setattr(bot, "DOWNLOAD_DIR", tmp_path)
     monkeypatch.setattr(bot, "DOWNLOAD_INDEX", DownloadIndex(tmp_path / "index.json"))
     monkeypatch.setattr(bot, "ALLOWED_USER_IDS", set())

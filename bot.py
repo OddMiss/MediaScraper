@@ -34,21 +34,14 @@ from dotenv import load_dotenv
 
 from download_index import DownloadIndex
 from download_queue import DownloadQueue, QueuedDownload
-from bilibili_source import BilibiliSource
 from ffmpeg_installer import FfmpegInstallError, FfmpegInstaller
-from inmp3_source import InMp3Source
+from media_worker_client import download_in_worker
 from media_types import MediaKind, SourceError
 from mp3_convert_index import Mp3ConvertIndex
 from mp3_converter import Mp3ConversionError, Mp3Converter
-from source_registry import SourceRegistry
+from source_catalog import create_source_registry
 from url_tools import extract_urls, title_hint_before_url
-from douyin_source import DouyinSource
 from douyin_profile_batch import DouyinProfileBatchDownloader
-from netease_music_source import NeteaseMusicSource
-from pipixia_source import PipixiaSource
-from tiktok_source import TikTokSource
-from x_twitter_source import XTwitterSource
-from xiaohongshu_source import XiaohongshuSource
 from video_index import VideoIndex
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -145,18 +138,7 @@ DOWNLOAD_QUEUE = DownloadQueue(SCRIPT_DIR / "runtime" / "download_tasks.sqlite3"
 ALLOWED_USER_IDS = {int(value) for value in os.getenv("ALLOWED_USER_IDS", "").split(",") if value.strip()}
 # Add each future platform implementation here.  The router keeps the bot and
 # queue independent from whether a plugin downloads video, images, or text.
-SOURCES = SourceRegistry(
-    [
-        BilibiliSource(),
-        XiaohongshuSource(),
-        DouyinSource(),
-        PipixiaSource(),
-        TikTokSource(),
-        XTwitterSource(),
-        NeteaseMusicSource(),
-        InMp3Source(),
-    ]
-)
+SOURCES = create_source_registry()
 DOUYIN_PROFILE_BATCH = DouyinProfileBatchDownloader()
 QUEUE_LOCK = asyncio.Lock()
 # Auxiliary audio work deliberately has its own queue. A long conversion or a
@@ -594,7 +576,11 @@ async def handle_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 if persistent_task_id is not None:
                     DOWNLOAD_QUEUE.mark_running(persistent_task_id)
                 media = await asyncio.to_thread(
-                    SOURCES.download, url, DOWNLOAD_DIR, title_hint
+                    download_in_worker,
+                    url,
+                    DOWNLOAD_DIR,
+                    title_hint,
+                    task_id=persistent_task_id,
                 )
                 DOWNLOAD_INDEX.record(url, platform, media)
                 for item in media:
@@ -737,10 +723,11 @@ async def _recover_interrupted_downloads(application: Application) -> None:
                     task.attempts,
                 )
                 media = await asyncio.to_thread(
-                    SOURCES.download,
+                    download_in_worker,
                     task.source_url,
                     DOWNLOAD_DIR,
                     task.title_hint,
+                    task_id=task.id,
                 )
                 DOWNLOAD_INDEX.record(task.source_url, task.platform, media)
                 lines = ["机器人重启后已恢复并完成下载："]
